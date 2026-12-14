@@ -122,6 +122,11 @@ listed fabrics that are already in the known set, so you can check those too.
 The issue goes away when the fabric is no longer listed or the option is
 switched off. Labels are shown sanitised and are redacted in the diagnostics.
 
+The issue's **Fix** button lists every unknown fabric, one line each with the
+vendor id the fabric reports (a vendor id proves nothing), and on submit adds
+exactly those to the known set. Nothing is added when the unknown fabrics
+changed after the form was opened, or when more than 20 are unknown.
+
 ## How entities find their device
 
 The health poll reuses the report matcher, with the same evidence in the

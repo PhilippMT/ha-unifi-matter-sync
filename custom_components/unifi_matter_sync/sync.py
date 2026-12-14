@@ -915,7 +915,13 @@ class SyncManager:
         info = await self._client.async_get_controller_info()
         warnings: list[str] = []
         if info.version not in ALLOWED_NETWORK_VERSIONS:
-            if not read_only:
+            allowed = bool(options.get(OPT_ALLOW_UNTESTED_VERSION, False))
+            if not read_only and allowed:
+                # Nothing is blocked: the warning in the report is enough.
+                ir.async_delete_issue(
+                    self._hass, DOMAIN, self._ids.issue(ISSUE_UNTESTED_VERSION)
+                )
+            elif not read_only:
                 ir.async_create_issue(
                     self._hass,
                     DOMAIN,
@@ -931,7 +937,7 @@ class SyncManager:
                         tested=", ".join(sorted(ALLOWED_NETWORK_VERSIONS)),
                     ),
                 )
-            if not options.get(OPT_ALLOW_UNTESTED_VERSION, False):
+            if not allowed:
                 return _Plan(
                     SyncReport(
                         created_at=dt_util.utcnow(),

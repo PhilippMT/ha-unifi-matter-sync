@@ -2,13 +2,18 @@
 
 Only these issues are fixable, and none of their flows talks to UniFi:
 
-- untested_version: turns on 'allow untested version' (reports only). It is
-  refused while a later automatic run could write: with 'allow writes on an
-  untested version' on, or with write mode api and automatic sync on.
+- untested_version: turns on 'allow untested version' (reports only). Like
+  the option itself it is not bound to the version: it stays on for later
+  untested versions until it is turned off in the options, and the issue
+  stays away while it is on. It is refused while a later automatic run
+  could write: with 'allow writes on an untested version' on, or with write
+  mode api and automatic sync on.
 - certificate_changed: starts the existing reauth flow, which asks for the
   credentials and a fresh confirmation of the new fingerprint.
-- unknown_fabric: adds the fabrics the issue lists to the stored baseline
-  (keys only, as the health coordinator stores them).
+- unknown_fabric: shows every unknown fabric (one line each, with the
+  vendor id it reports) and adds exactly those to the stored baseline (keys
+  only, as the health coordinator stores them). Nothing is added when more
+  than MAX_CONFIRM_FABRICS are unknown or the set changed before submit.
 
 Every other issue (write_unsupported, untested_version_write, readd_failed,
 missing_device, auto_sync_paused, thread_scope*) stays a plain notice: it
@@ -22,7 +27,10 @@ ids that carry the entry id.
 
 from __future__ import annotations
 
+from collections import Counter
+from dataclasses import replace
 from typing import Any
+import unicodedata
 
 from homeassistant.components.repairs import RepairsFlow, RepairsFlowResult
 from homeassistant.config_entries import ConfigEntryState
@@ -44,9 +52,10 @@ from .const import (
 )
 from .coordinator import UnifiMatterSyncConfigEntry
 from .drift import fabric_key
-from .health import fabric_labels
+from .health import fabric_label
 from .issues import ISSUE_DATA_ENTRY_ID
 from .scope import entry_ids
+from .unifi.api import ThreadFabric
 
 FIXABLE_ISSUES = frozenset(
     {ISSUE_UNTESTED_VERSION, ISSUE_CERTIFICATE_CHANGED, ISSUE_UNKNOWN_FABRIC}
@@ -57,6 +66,11 @@ ABORT_UNTESTED_WRITE_ON = "untested_write_on"
 ABORT_API_AUTO_SYNC = "api_auto_sync"
 ABORT_REAUTH_STARTED = "reauth_started"
 ABORT_NO_UNKNOWN_FABRIC = "no_unknown_fabric"
+ABORT_TOO_MANY_FABRICS = "too_many_unknown_fabrics"
+ABORT_FABRICS_CHANGED = "unknown_fabrics_changed"
+
+# The most unknown fabrics one confirm form lists; above it nothing is added.
+MAX_CONFIRM_FABRICS = 20
 
 
 def _entries(hass: HomeAssistant) -> list[UnifiMatterSyncConfigEntry]:
@@ -99,6 +113,48 @@ def _placeholders(hass: HomeAssistant, issue_id: str) -> dict[str, str]:
     if issue is None or issue.translation_placeholders is None:
         return {}
     return dict(issue.translation_placeholders)
+
+
+def unknown_by_key(entry: UnifiMatterSyncConfigEntry) -> dict[str, ThreadFabric]:
+    """Return the unknown fabrics of the last health poll by fabric key."""
+    data = entry.runtime_data.health.data
+    unknown = (data.unknown_fabrics if data is not None else None) or ()
+    by_key: dict[str, ThreadFabric] = {}
+    for fabric in unknown:
+        by_key.setdefault(fabric_key(fabric), fabric)
+    return by_key
+
+
+def _fold(text: str | None) -> str | None:
+    return unicodedata.normalize("NFKC", text) if text else text
+
+
+def fabric_line(fabric: ThreadFabric) -> str:
+    """Return one display safe line of a fabric: label and vendor id.
+
+    NFKC folds look alike punctuation (fullwidth parentheses, semicolons) to
+    ASCII first, so display_name strips it and a label cannot fake the
+    vendor id or a separator.
+    """
+    folded = replace(
+        fabric, label=_fold(fabric.label), vendor_name=_fold(fabric.vendor_name)
+    )
+    vendor = str(fabric.vendor_id) if fabric.vendor_id is not None else "?"
+    return f"{fabric_label(folded)} ({vendor})"
+
+
+def fabric_lines(fabrics: list[ThreadFabric]) -> str:
+    """Return one markdown list line per fabric; same looking lines are marked."""
+    texts = [fabric_line(f) for f in fabrics]
+    counts = Counter(texts)
+    return "\n".join(
+        sorted(
+            f"- {text} ({counts[text]} fabrics with this label)"
+            if counts[text] > 1
+            else f"- {text}"
+            for text in texts
+        )
+    )
 
 
 class _AbortFlow(RepairsFlow):
@@ -218,28 +274,50 @@ class UnknownFabricFlow(_EntryFlow):
     def __init__(self, entry: UnifiMatterSyncConfigEntry) -> None:
         super().__init__(entry)
         self._keys: frozenset[str] | None = None
-        self._labels = ""
+        self._lines = ""
 
     async def async_step_confirm(
         self, user_input: dict[str, Any] | None = None
     ) -> RepairsFlowResult:
-        """Confirm the fabrics shown, then add exactly those to the baseline."""
+        """Confirm the fabrics shown, then add exactly those to the baseline.
+
+        Every unknown fabric is shown, one line each. More than
+        MAX_CONFIRM_FABRICS, or a set that changed between the form and the
+        submit, adds nothing.
+        """
         if not self._loaded():
             return self.async_abort(reason=ABORT_ENTRY_NOT_LOADED)
-        runtime = self._entry.runtime_data
+        current = unknown_by_key(self._entry)
         if self._keys is None:
-            data = runtime.health.data
-            unknown = (data.unknown_fabrics if data is not None else None) or ()
-            if not unknown:
+            if not current:
                 return self.async_abort(reason=ABORT_NO_UNKNOWN_FABRIC)
-            # The fabrics shown now are the ones accepted on submit, even if
-            # a poll in between sees another one.
-            self._keys = frozenset(fabric_key(f) for f in unknown)
-            self._labels = ", ".join(fabric_labels(unknown))
+            if len(current) > MAX_CONFIRM_FABRICS:
+                return self.async_abort(reason=ABORT_TOO_MANY_FABRICS)
+            self._keys = frozenset(current)
+            self._lines = fabric_lines(list(current.values()))
         if user_input is None:
-            return self._show_confirm(fabrics=self._labels)
+            return self._show_confirm(fabrics=self._lines, count=str(len(self._keys)))
+        if frozenset(current) != self._keys:
+            return self.async_abort(reason=ABORT_FABRICS_CHANGED)
+        runtime = self._entry.runtime_data
         store = runtime.store
-        await store.async_set_known_fabrics((store.known_fabrics or set()) | self._keys)
+        await store.async_set_known_fabrics(
+            (store.known_fabrics or frozenset()) | self._keys
+        )
+        # The entities follow now, from the data already read: a refresh
+        # would poll UniFi, and no fix flow talks to UniFi.
+        health = runtime.health
+        if (data := health.data) is not None and data.unknown_fabrics is not None:
+            health.async_set_updated_data(
+                replace(
+                    data,
+                    unknown_fabrics=tuple(
+                        f
+                        for f in data.unknown_fabrics
+                        if fabric_key(f) not in self._keys
+                    ),
+                )
+            )
         return self.async_create_entry(data={})
 
 

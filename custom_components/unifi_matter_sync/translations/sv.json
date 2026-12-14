@@ -654,7 +654,7 @@
         "step": {
           "confirm": {
             "title": "Slå på rapporter för UniFi Network {version} ({entry})",
-            "description": "UniFi Network {version} har inte testats (testade eller kontrollerade: {tested}), så rapporter och skrivning är pausade. Skicka för att slå på 'Tillåt rapporter på en otestad UniFi Network-version' på egen risk. Det gäller bara rapporter: ingen enhet läggs till på en otestad version om du inte också slår på 'Tillåt skrivning på en otestad UniFi Network-version' i alternativen."
+            "description": "UniFi Network {version} har inte testats (testade eller kontrollerade: {tested}), så rapporter och skrivning är pausade. Skicka för att slå på 'Tillåt rapporter på en otestad UniFi Network-version' på egen risk. Den gäller även senare otestade versioner tills du stänger av den. Bara rapporter: ingen enhet läggs till om du inte också slår på 'Tillåt skrivning på en otestad UniFi Network-version'."
           }
         },
         "abort": {
@@ -730,12 +730,14 @@
         "step": {
           "confirm": {
             "title": "Okänd Matter-fabric på Thread-nätverket ({entry})",
-            "description": "UniFi listar en Matter-fabric som inte fanns när de kända sparades: {fabrics}. En ny fabric kan vara en styrenhet som du nyss har lagt till, eller en som du inte känner till. Redan kända: {known}. Kontrollera styrenheterna i dina Matter-appar. Skicka bara om du känner till varje listad fabric: de läggs till bland de kända och ger inte längre den här varningen."
+            "description": "UniFi listar Matter-fabrics som inte finns bland de kända ({count} st, var och en med det tillverkar-id den uppger):\n\n{fabrics}\n\nEn ny fabric kan vara en styrenhet som du nyss har lagt till, eller en som du inte känner till. Listas nu och finns redan bland de kända: {known}. Kontrollera styrenheterna i dina Matter-appar. Skicka bara om du känner till varje listad fabric: exakt dessa läggs till bland de kända."
           }
         },
         "abort": {
           "entry_not_loaded": "Integrationsposten är inte laddad. Ladda om den och försök igen.",
-          "no_unknown_fabric": "Den senaste Thread-hälsoavläsningen listar ingen okänd fabric, så inget lades till bland de kända."
+          "no_unknown_fabric": "Den senaste Thread-hälsoavläsningen listar ingen okänd fabric, så inget lades till bland de kända.",
+          "too_many_unknown_fabrics": "UniFi listar fler okända fabrics än det här formuläret kan visa, så inget lades till. Ta bort de fabrics du inte känner till i dina Matter-appar, eller stäng av varningen för okända fabrics i alternativen.",
+          "unknown_fabrics_changed": "De okända fabrics ändrades efter att formuläret öppnades, så inget lades till. Öppna ärendet igen för att se den aktuella listan."
         }
       }
     }

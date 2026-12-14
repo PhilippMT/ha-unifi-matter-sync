@@ -158,11 +158,35 @@ async def test_untested_fix_sets_option_only(
     assert entry.options == {**before, OPT_ALLOW_UNTESTED_VERSION: True}
     assert not entry.options.get(OPT_ALLOW_UNTESTED_VERSION_WRITE)
     assert _issue(hass, issue_id) is None
-    # The next report runs (with the warning), and the issue comes back.
+    # The next report runs with the warning; the issue stays gone while the
+    # option is on.
     await _press(hass, entry)
     report = entry.runtime_data.coordinator.data
     assert report.blocked_reason is None and report.missing_count == 1
-    assert _issue(hass, issue_id) is not None
+    assert report.warnings
+    assert _issue(hass, issue_id) is None
+
+
+async def test_untested_issue_follows_the_option(
+    hass: HomeAssistant,
+    setup_integration: MockConfigEntry,
+    fake_unifi: FakeUnifiClient,
+) -> None:
+    entry = setup_integration
+    issue_id = await _untested_issue(hass, entry, fake_unifi)
+    # On: the next report removes the issue and runs with the warning.
+    await _set(hass, entry, **{OPT_ALLOW_UNTESTED_VERSION: True})
+    await _press(hass, entry)
+    report = entry.runtime_data.coordinator.data
+    assert report.blocked_reason is None and report.warnings
+    assert _issue(hass, issue_id) is None
+    # Off again: the issue is back, fixable, and the report is blocked.
+    await _set(hass, entry, **{OPT_ALLOW_UNTESTED_VERSION: False})
+    await _press(hass, entry)
+    report = entry.runtime_data.coordinator.data
+    assert report.blocked_reason
+    issue = _issue(hass, issue_id)
+    assert issue is not None and issue.is_fixable is True
 
 
 async def test_untested_fix_refused_when_untested_write_toggle_on(
@@ -314,6 +338,38 @@ def _fabric_networks() -> list[ThreadNetwork]:
     return [n for r in records if (n := parse_thread_network(r)) is not None]
 
 
+async def _fabric_setup(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    fake_unifi: FakeUnifiClient,
+    *extra: ThreadFabric,
+) -> frozenset[str]:
+    """Take the baseline, then list `extra` too; return the baseline."""
+    fake_unifi.thread_networks = _fabric_networks()
+    entry.add_to_hass(hass)
+    hass.config_entries.async_update_entry(entry, options={OPT_FABRIC_ALERTS: True})
+    with patch(UNIFI_FACTORY, return_value=fake_unifi):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    health = entry.runtime_data.health
+    await health.async_refresh()
+    baseline = entry.runtime_data.store.known_fabrics
+    assert baseline is not None and len(baseline) == 2
+    await _list_fabrics(entry, fake_unifi, *extra)
+    return baseline
+
+
+async def _list_fabrics(
+    entry: MockConfigEntry, fake_unifi: FakeUnifiClient, *extra: ThreadFabric
+) -> None:
+    """List the fixture fabrics plus `extra`, and poll."""
+    network = _fabric_networks()[0]
+    fake_unifi.thread_networks = [
+        replace(network, fabrics=(*(network.fabrics or ()), *extra))
+    ]
+    await entry.runtime_data.health.async_refresh()
+
+
 async def test_fabric_acknowledge_updates_baseline(
     hass: HomeAssistant,
     config_entry: MockConfigEntry,
@@ -321,35 +377,23 @@ async def test_fabric_acknowledge_updates_baseline(
     ha_nodes: dict[int, str],
     client: Any,
 ) -> None:
-    fake_unifi.thread_networks = _fabric_networks()
-    config_entry.add_to_hass(hass)
-    hass.config_entries.async_update_entry(
-        config_entry, options={OPT_FABRIC_ALERTS: True}
-    )
-    with patch(UNIFI_FACTORY, return_value=fake_unifi):
-        assert await hass.config_entries.async_setup(config_entry.entry_id)
-        await hass.async_block_till_done()
+    baseline = await _fabric_setup(hass, config_entry, fake_unifi, NEW_FABRIC)
     health = config_entry.runtime_data.health
     store = config_entry.runtime_data.store
-    await health.async_refresh()
-    baseline = store.known_fabrics
-    assert baseline is not None and len(baseline) == 2
-
-    network = fake_unifi.thread_networks[0]
-    fake_unifi.thread_networks = [
-        replace(network, fabrics=(*(network.fabrics or ()), NEW_FABRIC))
-    ]
-    await health.async_refresh()
     issue = _issue(hass, ISSUE_UNKNOWN_FABRIC)
     assert issue is not None and issue.is_fixable is True
     assert issue.data == {"entry_id": config_entry.entry_id}
 
     calls = list(fake_unifi.calls)
     status, form = await _start(client, ISSUE_UNKNOWN_FABRIC)
-    assert form["description_placeholders"]["fabrics"] == "Example Guest Fabric"
+    placeholders = form["description_placeholders"]
+    assert placeholders["fabrics"] == "- Example Guest Fabric (65523)"
+    assert placeholders["count"] == "1"
     result = await _submit(client, form["flow_id"])
     assert result["type"] == "create_entry"
     assert store.known_fabrics == baseline | {fabric_key(NEW_FABRIC)}
+    # The binary sensor follows right away, without a UniFi request.
+    assert health.data is not None and health.data.unknown_fabrics == ()
     # Keys only: the label itself is never stored.
     assert all("Example" not in key for key in store.known_fabrics)
     assert _issue(hass, ISSUE_UNKNOWN_FABRIC) is None
@@ -358,6 +402,117 @@ async def test_fabric_acknowledge_updates_baseline(
     # The next poll finds nothing unknown and raises nothing.
     await health.async_refresh()
     assert _issue(hass, ISSUE_UNKNOWN_FABRIC) is None
+
+
+async def test_fabric_same_label_two_vendors_lists_both(
+    hass: HomeAssistant,
+    config_entry: MockConfigEntry,
+    fake_unifi: FakeUnifiClient,
+    ha_nodes: dict[int, str],
+    client: Any,
+) -> None:
+    other = ThreadFabric(label="Example Guest Fabric", vendor_id=65524)
+    baseline = await _fabric_setup(hass, config_entry, fake_unifi, NEW_FABRIC, other)
+    status, form = await _start(client, ISSUE_UNKNOWN_FABRIC)
+    placeholders = form["description_placeholders"]
+    assert placeholders["fabrics"] == (
+        "- Example Guest Fabric (65523)\n- Example Guest Fabric (65524)"
+    )
+    assert placeholders["count"] == "2"
+    result = await _submit(client, form["flow_id"])
+    assert result["type"] == "create_entry"
+    assert config_entry.runtime_data.store.known_fabrics == baseline | {
+        fabric_key(NEW_FABRIC),
+        fabric_key(other),
+    }
+
+
+async def test_fabric_labels_that_look_the_same_are_marked(
+    hass: HomeAssistant,
+    config_entry: MockConfigEntry,
+    fake_unifi: FakeUnifiClient,
+    ha_nodes: dict[int, str],
+    client: Any,
+) -> None:
+    # A zero width space makes another key that renders the same.
+    twin = ThreadFabric(label="Example Guest Fabric\u200b", vendor_id=65523)
+    assert fabric_key(twin) != fabric_key(NEW_FABRIC)
+    await _fabric_setup(hass, config_entry, fake_unifi, NEW_FABRIC, twin)
+    status, form = await _start(client, ISSUE_UNKNOWN_FABRIC)
+    placeholders = form["description_placeholders"]
+    line = "- Example Guest Fabric (65523) (2 fabrics with this label)"
+    assert placeholders["fabrics"] == f"{line}\n{line}"
+    assert placeholders["count"] == "2"
+
+
+async def test_fabric_confirm_folds_lookalike_punctuation(
+    hass: HomeAssistant,
+    config_entry: MockConfigEntry,
+    fake_unifi: FakeUnifiClient,
+    ha_nodes: dict[int, str],
+    client: Any,
+) -> None:
+    # Fullwidth parentheses and semicolon fold to ASCII and are stripped.
+    fake = ThreadFabric(label="Example\uff0865521\uff09\uff1b Home", vendor_id=65523)
+    await _fabric_setup(hass, config_entry, fake_unifi, fake)
+    status, form = await _start(client, ISSUE_UNKNOWN_FABRIC)
+    assert form["description_placeholders"]["fabrics"] == (
+        "- Example 65521 Home (65523)"
+    )
+
+
+async def test_fabric_more_than_the_cap_aborts(
+    hass: HomeAssistant,
+    config_entry: MockConfigEntry,
+    fake_unifi: FakeUnifiClient,
+    ha_nodes: dict[int, str],
+    client: Any,
+) -> None:
+    many = [ThreadFabric(label=f"Example {i:02}", vendor_id=65523) for i in range(21)]
+    baseline = await _fabric_setup(hass, config_entry, fake_unifi, *many)
+    status, result = await _start(client, ISSUE_UNKNOWN_FABRIC)
+    assert result["type"] == "abort"
+    assert result["reason"] == "too_many_unknown_fabrics"
+    assert config_entry.runtime_data.store.known_fabrics == baseline
+    assert _issue(hass, ISSUE_UNKNOWN_FABRIC) is not None
+    # At the cap the form shows every one.
+    await _list_fabrics(config_entry, fake_unifi, *many[:20])
+    status, form = await _start(client, ISSUE_UNKNOWN_FABRIC)
+    assert form["type"] == "form"
+    lines = form["description_placeholders"]["fabrics"].split("\n")
+    assert lines == [f"- Example {i:02} (65523)" for i in range(20)]
+    assert form["description_placeholders"]["count"] == "20"
+
+
+async def test_fabric_set_changed_between_form_and_submit_aborts(
+    hass: HomeAssistant,
+    config_entry: MockConfigEntry,
+    fake_unifi: FakeUnifiClient,
+    ha_nodes: dict[int, str],
+    client: Any,
+) -> None:
+    baseline = await _fabric_setup(hass, config_entry, fake_unifi, NEW_FABRIC)
+    store = config_entry.runtime_data.store
+    status, form = await _start(client, ISSUE_UNKNOWN_FABRIC)
+    assert form["description_placeholders"]["count"] == "1"
+    other = ThreadFabric(label="Example Other Fabric", vendor_id=65524)
+    await _list_fabrics(config_entry, fake_unifi, NEW_FABRIC, other)
+    calls = list(fake_unifi.calls)
+    result = await _submit(client, form["flow_id"])
+    assert result["type"] == "abort"
+    assert result["reason"] == "unknown_fabrics_changed"
+    assert store.known_fabrics == baseline
+    assert fake_unifi.calls == calls
+    # Opened again: both are shown, and both are added.
+    status, form = await _start(client, ISSUE_UNKNOWN_FABRIC)
+    assert form["description_placeholders"]["count"] == "2"
+    result = await _submit(client, form["flow_id"])
+    assert result["type"] == "create_entry"
+    assert store.known_fabrics == baseline | {
+        fabric_key(NEW_FABRIC),
+        fabric_key(other),
+    }
+    assert fake_unifi.calls == calls
 
 
 async def test_fabric_acknowledge_without_unknown_fabric_aborts(
