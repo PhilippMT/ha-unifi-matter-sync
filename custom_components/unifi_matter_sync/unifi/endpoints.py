@@ -39,9 +39,9 @@ ALLOWED_NETWORK_VERSIONS: Final[frozenset[str]] = (
 # responses of every read, captured from a real console of this version,
 # parse with the integration's own code and carry every key the parser
 # reads. Reports run on these versions without the untested toggle. Writes
-# do NOT: they still need "allow writes on an untested version" bound to
-# exactly this version, and that toggle is never bound automatically on a
-# reports verified version (see SyncManager._untested_write_block).
+# do NOT: they still need "allow writes on an untested version" switched on
+# in the options and confirmed there for exactly this version; sync never
+# binds or confirms it (see SyncManager._untested_write_block).
 #
 # Empty on purpose. A version is added here only in the same commit as its
 # sanitized raw capture fixtures (tests/fixtures, checked by

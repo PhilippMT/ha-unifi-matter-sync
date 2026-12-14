@@ -9,10 +9,12 @@ from __future__ import annotations
 
 from datetime import timedelta
 from typing import Any
+from unittest.mock import AsyncMock
 
 from freezegun.api import FrozenDateTimeFactory
 from homeassistant.components import persistent_notification as pn
 from homeassistant.core import HomeAssistant
+from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import issue_registry as ir
 import pytest
 from pytest_homeassistant_custom_component.common import (
@@ -27,6 +29,7 @@ from custom_components.unifi_matter_sync.const import (
     DOMAIN,
     ISSUE_UNTESTED_VERSION,
     ISSUE_UNTESTED_VERSION_WRITE,
+    ISSUE_UNTESTED_VERSION_WRITE_REPORTS_VERIFIED,
     NOTIFICATION_ID,
     OPT_ALLOW_UNTESTED_VERSION,
     OPT_ALLOW_UNTESTED_VERSION_WRITE,
@@ -34,11 +37,15 @@ from custom_components.unifi_matter_sync.const import (
     OPT_HEALTH_POLLING,
     OPT_MANUAL_MAPPINGS,
     OPT_NAME_SYNC,
+    OPT_UNTESTED_WRITE_CONFIRMED,
     OPT_UNTESTED_WRITE_VERSION,
     WRITE_MODE_API,
 )
+from custom_components.unifi_matter_sync.sync import SyncManager
+from custom_components.unifi_matter_sync.unifi.api import UnifiConnectionError
 
 from .fakes import FakeMatterClient, FakeUnifiClient
+from .test_options_prefill import initial_data, serialize
 
 VERIFIED = "11.9.999"
 FIVE = timedelta(minutes=5)
@@ -125,7 +132,9 @@ async def test_unbound_write_toggle_never_writes_on_an_automatic_run(
     assert setup_integration.options[OPT_ALLOW_UNTESTED_VERSION_WRITE] is True
     registry = ir.async_get(hass)
     assert registry.async_get_issue(DOMAIN, ISSUE_UNTESTED_VERSION) is None
-    assert registry.async_get_issue(DOMAIN, ISSUE_UNTESTED_VERSION_WRITE)
+    issue = registry.async_get_issue(DOMAIN, ISSUE_UNTESTED_VERSION_WRITE)
+    assert issue is not None
+    assert issue.translation_key == ISSUE_UNTESTED_VERSION_WRITE_REPORTS_VERIFIED
 
     # Later intervals stay blocked, never bind, and do not notify again.
     assert _note(hass, NOTIFICATION_ID) is not None
@@ -168,6 +177,7 @@ async def test_write_toggle_bound_to_exactly_this_version_writes(
         **{
             OPT_ALLOW_UNTESTED_VERSION_WRITE: True,
             OPT_UNTESTED_WRITE_VERSION: VERIFIED,
+            OPT_UNTESTED_WRITE_CONFIRMED: VERIFIED,
         },
     )
     await _advance(hass, freezer, FIVE)
@@ -193,6 +203,7 @@ async def test_write_toggle_bound_to_another_version_switches_off(
         **{
             OPT_ALLOW_UNTESTED_VERSION_WRITE: True,
             OPT_UNTESTED_WRITE_VERSION: "11.9.1",
+            OPT_UNTESTED_WRITE_CONFIRMED: "11.9.1",
         },
     )
     await _advance(hass, freezer, FIVE)
@@ -200,6 +211,46 @@ async def test_write_toggle_bound_to_another_version_switches_off(
     assert fake_unifi.name_calls == []
     assert setup_integration.options[OPT_ALLOW_UNTESTED_VERSION_WRITE] is False
     assert OPT_UNTESTED_WRITE_VERSION not in setup_integration.options
+    assert OPT_UNTESTED_WRITE_CONFIRMED not in setup_integration.options
+
+
+@pytest.mark.usefixtures("reports_verified")
+async def test_sync_bound_but_unconfirmed_toggle_never_writes(
+    hass: HomeAssistant,
+    setup_integration: MockConfigEntry,
+    fake_unifi: FakeUnifiClient,
+    fake_matter_client: FakeMatterClient,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    # A binding from before the confirm marker existed does not count.
+    await _auto_writes(
+        hass,
+        setup_integration,
+        **{
+            OPT_ALLOW_UNTESTED_VERSION_WRITE: True,
+            OPT_UNTESTED_WRITE_VERSION: VERIFIED,
+        },
+    )
+    await _advance(hass, freezer, FIVE)
+    assert setup_integration.runtime_data.auto_sync.state.result == "blocked"
+    assert "add" not in fake_unifi.calls
+    assert fake_unifi.name_calls == []
+    assert fake_matter_client.open_calls == []
+    assert OPT_UNTESTED_WRITE_CONFIRMED not in setup_integration.options
+    issue = ir.async_get(hass).async_get_issue(DOMAIN, ISSUE_UNTESTED_VERSION_WRITE)
+    assert issue is not None
+    assert issue.translation_key == ISSUE_UNTESTED_VERSION_WRITE_REPORTS_VERIFIED
+
+
+async def test_write_block_without_a_version_blocks(
+    hass: HomeAssistant, setup_integration: MockConfigEntry
+) -> None:
+    # A report without a controller version never counts as bound.
+    await _set(hass, setup_integration, **{OPT_ALLOW_UNTESTED_VERSION_WRITE: True})
+    manager = setup_integration.runtime_data.sync_manager
+    assert manager._untested_write_block(None) is not None
+    assert OPT_UNTESTED_WRITE_VERSION not in setup_integration.options
+    assert OPT_UNTESTED_WRITE_CONFIRMED not in setup_integration.options
 
 
 @pytest.mark.usefixtures("reports_verified")
@@ -256,9 +307,182 @@ async def test_doctor_reports_verified_branch(
     options: dict[str, Any] = {OPT_ALLOW_UNTESTED_VERSION_WRITE: True}
     if bound:
         options[OPT_UNTESTED_WRITE_VERSION] = VERIFIED
+        options[OPT_UNTESTED_WRITE_CONFIRMED] = VERIFIED
     await _set(hass, setup_integration, **options)
     check = await _doctor(hass)
     assert check["status"] == "warning"
     assert "reports verified" in check["detail"]
     assert ("bound to it" in check["detail"]) is bound
     assert ("blocked" in check["detail"]) is not bound
+
+
+async def _open(hass: HomeAssistant, entry: MockConfigEntry) -> dict[str, Any]:
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    return await hass.config_entries.options.async_configure(  # type: ignore[no-any-return]
+        result["flow_id"], {"next_step_id": "settings"}
+    )
+
+
+def _toggle_on() -> dict[str, Any]:
+    return {"advanced": {OPT_ALLOW_UNTESTED_VERSION_WRITE: True}}
+
+
+@pytest.mark.usefixtures("reports_verified")
+async def test_options_bind_the_write_toggle_to_the_confirmed_version(
+    hass: HomeAssistant,
+    setup_integration: MockConfigEntry,
+    fake_unifi: FakeUnifiClient,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    entry = setup_integration
+    await _auto_writes(hass, entry)
+    await _advance(hass, freezer, FIVE)
+    auto = entry.runtime_data.auto_sync
+    assert auto.state.result == "blocked"
+    registry = ir.async_get(hass)
+    assert registry.async_get_issue(DOMAIN, ISSUE_UNTESTED_VERSION_WRITE)
+
+    form = await _open(hass, entry)
+    result = await hass.config_entries.options.async_configure(
+        form["flow_id"], _toggle_on()
+    )
+    assert result["step_id"] == "confirm_risky"
+    risks = result["description_placeholders"]["risks"]
+    assert f"UniFi Network {VERIFIED}" in risks
+    assert "{version}" not in risks
+    # Nothing is bound before the user confirms.
+    assert OPT_UNTESTED_WRITE_VERSION not in entry.options
+    assert OPT_UNTESTED_WRITE_CONFIRMED not in entry.options
+    result = await hass.config_entries.options.async_configure(
+        form["flow_id"], {"confirm_risky": True}
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    assert entry.options[OPT_ALLOW_UNTESTED_VERSION_WRITE] is True
+    assert entry.options[OPT_UNTESTED_WRITE_VERSION] == VERIFIED
+    assert entry.options[OPT_UNTESTED_WRITE_CONFIRMED] == VERIFIED
+
+    await _advance(hass, freezer, HOUR)
+    assert auto.state.result == "added"
+    assert len(fake_unifi.add_names) == 1
+    assert registry.async_get_issue(DOMAIN, ISSUE_UNTESTED_VERSION_WRITE) is None
+
+
+@pytest.mark.usefixtures("reports_verified")
+@pytest.mark.parametrize(
+    "case", ["read_error", "bad_version", "unloaded", "busy", "timeout"]
+)
+async def test_options_refuse_the_write_toggle_without_a_readable_version(
+    hass: HomeAssistant,
+    setup_integration: MockConfigEntry,
+    fake_unifi: FakeUnifiClient,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    entry = setup_integration
+    await _set(hass, entry, **{OPT_AUTO_SYNC: True, OPT_HEALTH_POLLING: False})
+    if case == "read_error":
+        fake_unifi.info_exc = UnifiConnectionError("down")
+    elif case == "bad_version":
+        fake_unifi.version = "11.x"
+    elif case == "unloaded":
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
+    elif case == "busy":
+        monkeypatch.setattr(SyncManager, "busy", property(lambda self: True))
+    else:
+        monkeypatch.setattr(
+            fake_unifi,
+            "async_get_controller_info",
+            AsyncMock(side_effect=TimeoutError),
+        )
+    form = await _open(hass, entry)
+    result = await hass.config_entries.options.async_configure(
+        form["flow_id"],
+        {"sync": {OPT_AUTO_SYNC: False}, **_toggle_on()},
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "settings"
+    assert result["errors"] == {"base": "untested_write_version_unknown"}
+    assert entry.options.get(OPT_ALLOW_UNTESTED_VERSION_WRITE) is not True
+    assert OPT_UNTESTED_WRITE_VERSION not in entry.options
+    assert OPT_UNTESTED_WRITE_CONFIRMED not in entry.options
+    # The form keeps what was typed.
+    shown = initial_data(serialize(result))
+    assert shown["advanced"][OPT_ALLOW_UNTESTED_VERSION_WRITE] is True
+    assert shown["sync"][OPT_AUTO_SYNC] is False
+    assert entry.options[OPT_AUTO_SYNC] is True
+
+
+@pytest.mark.usefixtures("reports_verified")
+async def test_unconfirmed_toggle_shows_off_and_saving_it_on_binds(
+    hass: HomeAssistant, setup_integration: MockConfigEntry
+) -> None:
+    entry = setup_integration
+    # A binding from before the confirm marker: on, bound, never confirmed.
+    await _set(
+        hass,
+        entry,
+        **{
+            OPT_ALLOW_UNTESTED_VERSION_WRITE: True,
+            OPT_UNTESTED_WRITE_VERSION: VERIFIED,
+        },
+    )
+    form = await _open(hass, entry)
+    submitted = initial_data(serialize(form))
+    assert submitted["advanced"][OPT_ALLOW_UNTESTED_VERSION_WRITE] is False
+    # Saving it unchanged leaves it off, fail safe.
+    result = await hass.config_entries.options.async_configure(
+        form["flow_id"], submitted
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    assert entry.options[OPT_ALLOW_UNTESTED_VERSION_WRITE] is False
+    assert OPT_UNTESTED_WRITE_VERSION not in entry.options
+    # Switching it on asks, reads the version and binds it once confirmed.
+    form = await _open(hass, entry)
+    submitted = initial_data(serialize(form))
+    submitted["advanced"][OPT_ALLOW_UNTESTED_VERSION_WRITE] = True
+    result = await hass.config_entries.options.async_configure(
+        form["flow_id"], submitted
+    )
+    assert result["step_id"] == "confirm_risky"
+    result = await hass.config_entries.options.async_configure(
+        form["flow_id"], {"confirm_risky": True}
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    assert entry.options[OPT_ALLOW_UNTESTED_VERSION_WRITE] is True
+    assert entry.options[OPT_UNTESTED_WRITE_VERSION] == VERIFIED
+    assert entry.options[OPT_UNTESTED_WRITE_CONFIRMED] == VERIFIED
+
+
+@pytest.mark.usefixtures("reports_verified")
+async def test_version_changed_before_confirm_switches_off(
+    hass: HomeAssistant,
+    setup_integration: MockConfigEntry,
+    fake_unifi: FakeUnifiClient,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    entry = setup_integration
+    # The report toggle lets the run reach the write gate on 11.9.998.
+    await _auto_writes(hass, entry, **{OPT_ALLOW_UNTESTED_VERSION: True})
+    form = await _open(hass, entry)
+    result = await hass.config_entries.options.async_configure(
+        form["flow_id"], _toggle_on()
+    )
+    assert result["step_id"] == "confirm_risky"
+    # The console moves to another version before the user confirms.
+    fake_unifi.version = "11.9.998"
+    result = await hass.config_entries.options.async_configure(
+        form["flow_id"], {"confirm_risky": True}
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    assert entry.options[OPT_UNTESTED_WRITE_CONFIRMED] == VERIFIED
+    await _advance(hass, freezer, FIVE)
+    assert entry.options[OPT_ALLOW_UNTESTED_VERSION_WRITE] is False
+    assert OPT_UNTESTED_WRITE_VERSION not in entry.options
+    assert OPT_UNTESTED_WRITE_CONFIRMED not in entry.options
+    assert "add" not in fake_unifi.calls
+    assert fake_unifi.name_calls == []

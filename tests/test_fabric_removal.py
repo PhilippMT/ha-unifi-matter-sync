@@ -48,6 +48,7 @@ from custom_components.unifi_matter_sync.const import (
     OPT_ALLOW_UNTESTED_VERSION_WRITE,
     OPT_AUTO_SYNC,
     OPT_ONLY_UNIFI_CONSOLE,
+    OPT_UNTESTED_WRITE_CONFIRMED,
     OPT_UNTESTED_WRITE_VERSION,
     WRITE_MODE_API,
 )
@@ -966,6 +967,7 @@ async def test_refuses_on_untested_version_unless_allowed(
             **enabled.options,
             OPT_ALLOW_UNTESTED_VERSION_WRITE: True,
             OPT_UNTESTED_WRITE_VERSION: "99.0.1",
+            OPT_UNTESTED_WRITE_CONFIRMED: "99.0.1",
         },
     )
     await hass.async_block_till_done()
@@ -1052,7 +1054,11 @@ async def test_reports_verified_version_removes_only_with_the_exact_binding(
     _nothing_sent(fake_matter_client)
     hass.config_entries.async_update_entry(
         enabled,
-        options={**enabled.options, OPT_UNTESTED_WRITE_VERSION: "99.0.1"},
+        options={
+            **enabled.options,
+            OPT_UNTESTED_WRITE_VERSION: "99.0.1",
+            OPT_UNTESTED_WRITE_CONFIRMED: "99.0.1",
+        },
     )
     await hass.async_block_till_done()
     response = await _remove(hass, device_id=stale_device, dry_run=False, confirm=True)
@@ -1071,8 +1077,10 @@ async def test_untested_write_toggle_bound_to_another_version_refuses(
         enabled,
         options={
             **enabled.options,
+            OPT_ALLOW_UNTESTED_VERSION: True,
             OPT_ALLOW_UNTESTED_VERSION_WRITE: True,
             OPT_UNTESTED_WRITE_VERSION: "99.0.1",
+            OPT_UNTESTED_WRITE_CONFIRMED: "99.0.1",
         },
     )
     await hass.async_block_till_done()
@@ -1084,6 +1092,36 @@ async def test_untested_write_toggle_bound_to_another_version_refuses(
         confirm=True,
     )
     _nothing_sent(fake_matter_client)
+
+
+async def test_real_removal_needs_the_read_tier_gate(
+    hass: HomeAssistant,
+    enabled: MockConfigEntry,
+    stale_device: str,
+    fake_unifi: FakeUnifiClient,
+    fake_matter_client: RemovalMatterClient,
+) -> None:
+    """A real removal on an untested version needs the report toggle too."""
+    fake_unifi.version = "99.0.1"
+    hass.config_entries.async_update_entry(
+        enabled,
+        options={
+            **enabled.options,
+            OPT_ALLOW_UNTESTED_VERSION: False,
+            OPT_ALLOW_UNTESTED_VERSION_WRITE: True,
+        },
+    )
+    await hass.async_block_till_done()
+    await _refused(
+        hass,
+        "remove_fabric_untested_version",
+        device_id=stale_device,
+        dry_run=False,
+        confirm=True,
+    )
+    _nothing_sent(fake_matter_client)
+    assert OPT_UNTESTED_WRITE_VERSION not in enabled.options
+    assert OPT_UNTESTED_WRITE_CONFIRMED not in enabled.options
 
 
 async def test_removal_refused_when_write_mode_is_not_api(

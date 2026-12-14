@@ -64,10 +64,14 @@ version.
 
 Reports run on these versions without the untested version toggle. **Writes
 are not verified on them.** An add, a name change or a stale fabric removal
-still needs "Allow writes on an untested UniFi Network version", and on these
-versions the toggle counts only when it is already bound to exactly that
-version. It is never bound automatically there, so an automatic sync never
-starts writing just because a version moved into this tier.
+still needs "Allow writes on an untested UniFi Network version", and the
+toggle counts only when it is bound to exactly the running version. Only the
+options bind it: when you switch it on there, the console version is read and
+shown, and the toggle is bound once you confirm that version. If the version
+cannot be read, the toggle stays off. An automatic sync never binds it, so
+it never starts writing just because a version moved into this tier. A toggle
+that was on before this rule shows as off: switch it on again and confirm the
+version.
 
 No version is listed yet. A version is added only together with its sanitized
 raw capture fixtures and the key set comparison.
