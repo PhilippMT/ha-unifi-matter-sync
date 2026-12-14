@@ -15,6 +15,7 @@ from freezegun.api import FrozenDateTimeFactory
 from homeassistant.components import persistent_notification as pn
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import issue_registry as ir
 import pytest
 from pytest_homeassistant_custom_component.common import (
@@ -44,7 +45,7 @@ from custom_components.unifi_matter_sync.const import (
 from custom_components.unifi_matter_sync.sync import SyncManager
 from custom_components.unifi_matter_sync.unifi.api import UnifiConnectionError
 
-from .fakes import FakeMatterClient, FakeUnifiClient
+from .fakes import FakeMatterClient, FakeUnifiClient, commissioned_nodes
 from .test_options_prefill import initial_data, serialize
 
 VERIFIED = "11.9.999"
@@ -486,3 +487,94 @@ async def test_version_changed_before_confirm_switches_off(
     assert OPT_UNTESTED_WRITE_CONFIRMED not in entry.options
     assert "add" not in fake_unifi.calls
     assert fake_unifi.name_calls == []
+
+
+# Manual writes on a reports verified version: the toggle on but unbound (the
+# owner case), or bound without the confirm marker (a binding from before),
+# never lets a manual call write.
+UNCONFIRMED = [
+    pytest.param({}, id="unbound"),
+    pytest.param({OPT_UNTESTED_WRITE_VERSION: VERIFIED}, id="bound_unconfirmed"),
+]
+
+
+@pytest.mark.usefixtures("reports_verified")
+@pytest.mark.parametrize("binding", UNCONFIRMED)
+async def test_manual_sync_names_is_refused_with_the_toggle_on_and_unbound(
+    hass: HomeAssistant,
+    setup_integration: MockConfigEntry,
+    fake_unifi: FakeUnifiClient,
+    binding: dict[str, Any],
+) -> None:
+    entry = setup_integration
+    fake_unifi.matter_nodes = commissioned_nodes(fake_unifi.clients)
+    await _set(
+        hass,
+        entry,
+        **{
+            CONF_WRITE_MODE: WRITE_MODE_API,
+            OPT_NAME_SYNC: True,
+            OPT_MANUAL_MAPPINGS: {"1": "1000001", "2": "1000002"},
+            OPT_ALLOW_UNTESTED_VERSION_WRITE: True,
+            **binding,
+        },
+    )
+    preview = await hass.services.async_call(
+        DOMAIN, "sync_names", {}, blocking=True, return_response=True
+    )
+    assert preview is not None
+    assert preview["result"] == "would_rename"
+    with pytest.raises(ServiceValidationError) as err:
+        await hass.services.async_call(
+            DOMAIN,
+            "sync_names",
+            {"dry_run": False, "confirm": True},
+            blocking=True,
+            return_response=True,
+        )
+    assert err.value.translation_key == "name_sync_blocked"
+    assert fake_unifi.name_calls == []
+    assert "set_name" not in fake_unifi.calls
+    assert entry.options.get(OPT_UNTESTED_WRITE_VERSION) == binding.get(
+        OPT_UNTESTED_WRITE_VERSION
+    )
+    assert OPT_UNTESTED_WRITE_CONFIRMED not in entry.options
+    assert entry.options[OPT_ALLOW_UNTESTED_VERSION_WRITE] is True
+
+
+@pytest.mark.usefixtures("reports_verified")
+@pytest.mark.parametrize("binding", UNCONFIRMED)
+async def test_manual_apply_is_refused_with_the_toggle_on_and_unbound(
+    hass: HomeAssistant,
+    setup_integration: MockConfigEntry,
+    fake_unifi: FakeUnifiClient,
+    fake_matter_client: FakeMatterClient,
+    binding: dict[str, Any],
+) -> None:
+    entry = setup_integration
+    await _set(
+        hass,
+        entry,
+        **{
+            CONF_WRITE_MODE: WRITE_MODE_API,
+            OPT_ALLOW_UNTESTED_VERSION_WRITE: True,
+            **binding,
+        },
+    )
+    response = await hass.services.async_call(
+        DOMAIN,
+        "sync",
+        {"dry_run": False, "confirm": True},
+        blocking=True,
+        return_response=True,
+    )
+    assert response is not None
+    assert "exactly this version" in str(response["blocked_reason"])
+    assert response["results"] == []
+    assert "add" not in fake_unifi.calls
+    assert fake_unifi.add_names == []
+    assert fake_matter_client.open_calls == []
+    assert entry.options.get(OPT_UNTESTED_WRITE_VERSION) == binding.get(
+        OPT_UNTESTED_WRITE_VERSION
+    )
+    assert OPT_UNTESTED_WRITE_CONFIRMED not in entry.options
