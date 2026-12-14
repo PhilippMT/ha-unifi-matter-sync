@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import timedelta
 import json
+import logging
 from typing import Any
 from unittest.mock import patch
 
@@ -21,8 +22,12 @@ from pytest_homeassistant_custom_component.common import (
 
 from custom_components.unifi_matter_sync.binary_sensor import (
     ThreadBorderRouterStaleSensor,
+    ThreadUnknownFabricSensor,
 )
 from custom_components.unifi_matter_sync.const import (
+    CONF_SITE,
+    CONF_THREAD_EXT_PAN_ID,
+    CONF_THREAD_NETWORK,
     DOMAIN,
     FABRIC_ALERTS_DEFAULT,
     HEALTH_READ_NODES_DEFAULT,
@@ -34,12 +39,15 @@ from custom_components.unifi_matter_sync.const import (
 from custom_components.unifi_matter_sync.diagnostics import (
     async_get_config_entry_diagnostics,
 )
+from custom_components.unifi_matter_sync.doctor import _drift_detail, async_run_doctor
+from custom_components.unifi_matter_sync.drift import fabric_key
 from custom_components.unifi_matter_sync.health import (
     ThreadHealthCoordinator,
     fabric_label,
     fabric_labels,
     router_stale,
 )
+from custom_components.unifi_matter_sync.health_sensor import ThreadFabricsSensor
 from custom_components.unifi_matter_sync.store import MappingStore
 from custom_components.unifi_matter_sync.unifi.api import (
     MatterNode,
@@ -72,6 +80,8 @@ LEAKS = (
     "1000001",
 )
 NEW_FABRIC = ThreadFabric(label="Example Guest Fabric", vendor_id=65523)
+GUEST = ThreadNetwork("ExampleGuest", 20, None, ext_pan_id="fd00db8000000002")
+HOME_ID = "fd00db8000000001"
 
 
 def _fabric_networks() -> list[ThreadNetwork]:
@@ -149,6 +159,48 @@ def _health(entry: MockConfigEntry) -> ThreadHealthCoordinator:
 
 def _issue(hass: HomeAssistant) -> ir.IssueEntry | None:
     return ir.async_get(hass).async_get_issue(DOMAIN, ISSUE_UNKNOWN_FABRIC)
+
+
+def _scoped(
+    entry: MockConfigEntry, ext_pan_id: str | None = HOME_ID
+) -> MockConfigEntry:
+    """The same entry, scoped to the home Thread network."""
+    data = {**entry.data, CONF_THREAD_NETWORK: "ExampleThread"}
+    if ext_pan_id is not None:
+        data[CONF_THREAD_EXT_PAN_ID] = ext_pan_id
+    return MockConfigEntry(
+        domain=DOMAIN,
+        title=entry.title,
+        unique_id=entry.unique_id,
+        data=data,
+        options={},
+    )
+
+
+def _guest_node(fake_unifi: FakeUnifiClient) -> None:
+    """A second Thread network and a commissioned node on its channel."""
+    home = replace(_fabric_networks()[0], device_count=None)
+    fake_unifi.thread_networks = [home, GUEST]
+    nodes = commissioned_nodes(fake_unifi.clients)
+    nodes[0] = replace(nodes[0], channel=20)
+    fake_unifi.matter_nodes = nodes
+
+
+async def _refresh(entry: MockConfigEntry) -> None:
+    await _health(entry).async_refresh()
+    await _health(entry).hass.async_block_till_done()
+
+
+def _fabric_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno >= logging.WARNING and "fabric" in r.getMessage()
+    ]
+
+
+def _with_fabric(network: ThreadNetwork, fabric: ThreadFabric) -> ThreadNetwork:
+    return replace(network, fabrics=(*(network.fabrics or ()), fabric))
 
 
 # ----------------------------------------------------------------- defaults
@@ -257,6 +309,41 @@ async def test_node_list_failure_never_latches_or_fails_the_poll(
     assert hass.states.get(routers).state == "2"  # type: ignore[union-attr]
 
 
+async def test_scoped_drift_compares_every_network(
+    hass: HomeAssistant,
+    config_entry: MockConfigEntry,
+    fake_unifi: FakeUnifiClient,
+    ha_nodes: dict[int, str],
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    _guest_node(fake_unifi)
+    entry = await _setup(hass, _scoped(config_entry), {OPT_HEALTH_READ_NODES: True})
+    await _advance(hass, freezer, FIRST)
+    data = _health(entry).data
+    assert data is not None and data.drift is not None
+    # The node on the other network's channel is not drift.
+    assert data.drift.channel_mismatch == 0
+    assert data.drift.networks_total == 2
+    # The network sensors still show the entry's own network only.
+    assert [n.name for n in data.networks or ()] == ["ExampleThread"]
+
+
+async def test_doctor_and_drift_sensor_agree_with_a_scope(
+    hass: HomeAssistant,
+    config_entry: MockConfigEntry,
+    fake_unifi: FakeUnifiClient,
+    ha_nodes: dict[int, str],
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    _guest_node(fake_unifi)
+    entry = await _setup(hass, _scoped(config_entry), {OPT_HEALTH_READ_NODES: True})
+    await _advance(hass, freezer, FIRST)
+    data = _health(entry).data
+    assert data is not None and data.drift is not None
+    checks = {c.key: c for c in await async_run_doctor(hass, entry)}
+    assert checks["unifi_drift"].detail == _drift_detail(data.drift)
+
+
 # ----------------------------------------------------------- border routers
 
 
@@ -335,6 +422,9 @@ async def test_no_per_poll_timestamps_on_enabled_entities(
     ]
     # The one entity that has it keeps it out of the recorder.
     assert "border_routers" in ThreadBorderRouterStaleSensor._unrecorded_attributes
+    # Fabric labels are kept out of the recorder too.
+    assert "fabrics" in ThreadFabricsSensor._unrecorded_attributes
+    assert "unknown_fabrics" in ThreadUnknownFabricSensor._unrecorded_attributes
 
 
 # ------------------------------------------------------------------ fabrics
@@ -432,15 +522,17 @@ async def test_without_alerts_no_repair_is_created(
     assert data is not None and data.unknown_fabrics == (NEW_FABRIC,)
 
 
+@pytest.mark.parametrize("listed", [None, ()])
 async def test_no_fabric_list_takes_no_baseline(
     hass: HomeAssistant,
     config_entry: MockConfigEntry,
     fake_unifi: FakeUnifiClient,
     ha_nodes: dict[int, str],
     freezer: FrozenDateTimeFactory,
+    listed: tuple[ThreadFabric, ...] | None,
 ) -> None:
     fake_unifi.thread_networks = [
-        replace(n, fabrics=None) for n in fake_unifi.thread_networks
+        replace(n, fabrics=listed) for n in fake_unifi.thread_networks
     ]
     await _setup(hass, config_entry, {OPT_FABRIC_ALERTS: True})
     await _advance(hass, freezer, FIRST)
@@ -448,10 +540,151 @@ async def test_no_fabric_list_takes_no_baseline(
     fabrics = hass.states.get(
         _entity_id(hass, config_entry, "sensor", "thread_fabrics")
     )
-    assert fabrics is not None and fabrics.state == STATE_UNAVAILABLE
+    assert fabrics is not None
+    assert fabrics.state == (STATE_UNAVAILABLE if listed is None else "0")
     data = _health(config_entry).data
-    assert data is not None and data.unknown_fabrics is None
+    assert data is not None and data.unknown_fabrics == listed
     assert _issue(hass) is None
+    # The first list with fabrics is the baseline, silently.
+    fake_unifi.thread_networks = _fabric_networks()
+    await _refresh(config_entry)
+    known = config_entry.runtime_data.store.known_fabrics
+    assert known is not None and len(known) == 2
+    assert _issue(hass) is None
+
+
+async def test_fabric_alert_survives_gaining_an_ext_pan_id(
+    hass: HomeAssistant,
+    config_entry: MockConfigEntry,
+    fake_unifi: FakeUnifiClient,
+    ha_nodes: dict[int, str],
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    entry = await _setup(hass, _scoped(config_entry, None), {OPT_FABRIC_ALERTS: True})
+    await _advance(hass, freezer, FIRST)
+    store = entry.runtime_data.store
+    assert store.known_fabrics is not None and len(store.known_fabrics) == 2
+    fake_unifi.thread_networks = [
+        _with_fabric(fake_unifi.thread_networks[0], NEW_FABRIC)
+    ]
+    await _refresh(entry)
+    assert _issue(hass) is not None
+    # Reconfigure stores the id of the same network: the same scope.
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, CONF_THREAD_EXT_PAN_ID: HOME_ID}
+    )
+    await hass.async_block_till_done()
+    await _refresh(entry)
+    assert len(store.known_fabrics) == 2
+    data = _health(entry).data
+    assert data is not None and data.unknown_fabrics == (NEW_FABRIC,)
+    assert _issue(hass) is not None
+
+
+async def test_fabric_alert_survives_a_network_rename(
+    hass: HomeAssistant,
+    config_entry: MockConfigEntry,
+    fake_unifi: FakeUnifiClient,
+    ha_nodes: dict[int, str],
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    entry = await _setup(hass, _scoped(config_entry), {OPT_FABRIC_ALERTS: True})
+    await _advance(hass, freezer, FIRST)
+    store = entry.runtime_data.store
+    assert store.known_fabrics is not None and len(store.known_fabrics) == 2
+    home = _with_fabric(fake_unifi.thread_networks[0], NEW_FABRIC)
+    fake_unifi.thread_networks = [home]
+    await _refresh(entry)
+    assert _issue(hass) is not None
+    # The network is renamed in UniFi (same extended PAN id) and the entry
+    # is reconfigured to the new name: the same scope.
+    fake_unifi.thread_networks = [replace(home, name="ExampleRenamed")]
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, CONF_THREAD_NETWORK: "ExampleRenamed"}
+    )
+    await hass.async_block_till_done()
+    await _refresh(entry)
+    assert len(store.known_fabrics) == 2
+    data = _health(entry).data
+    assert data is not None and data.unknown_fabrics == (NEW_FABRIC,)
+    assert _issue(hass) is not None
+
+
+@pytest.mark.parametrize("change", ["network", "site"])
+async def test_fabric_baseline_resets_when_the_scope_changes(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    config_entry: MockConfigEntry,
+    fake_unifi: FakeUnifiClient,
+    ha_nodes: dict[int, str],
+    freezer: FrozenDateTimeFactory,
+    caplog: pytest.LogCaptureFixture,
+    change: str,
+) -> None:
+    entry = await _setup(hass, _scoped(config_entry), {OPT_FABRIC_ALERTS: True})
+    await _advance(hass, freezer, FIRST)
+    store = entry.runtime_data.store
+    assert store.known_fabrics is not None and len(store.known_fabrics) == 2
+    home = fake_unifi.thread_networks[0]
+    # An open alert on the old scope.
+    other = ThreadFabric(label="Example Other Fabric", vendor_id=65524)
+    fake_unifi.thread_networks = [_with_fabric(home, other)]
+    await _refresh(entry)
+    assert _issue(hass) is not None
+    if change == "network":
+        fake_unifi.thread_networks = [home, replace(GUEST, fabrics=(NEW_FABRIC,))]
+        data = {
+            **entry.data,
+            CONF_THREAD_NETWORK: "ExampleGuest",
+            CONF_THREAD_EXT_PAN_ID: "fd00db8000000002",
+        }
+        expected = {fabric_key(NEW_FABRIC)}
+    else:
+        # Still listed: taken into the new baseline without an alert.
+        data = {**entry.data, CONF_SITE: "examplesite"}
+        expected = {fabric_key(f) for f in (*(home.fabrics or ()), other)}
+    caplog.clear()
+    hass.config_entries.async_update_entry(entry, data=data)
+    await hass.async_block_till_done()
+    await _refresh(entry)
+    # The baseline of the other scope says nothing here: a new one, silently.
+    assert store.known_fabrics == expected
+    assert _issue(hass) is None
+    warnings = _fabric_warnings(caplog)
+    assert len(warnings) == 1
+    for leak in ("Example", "fd00db8", "examplesite"):
+        assert leak not in warnings[0], leak
+    await _refresh(entry)
+    assert len(_fabric_warnings(caplog)) == 1
+    await hass.async_block_till_done()
+    stored = json.dumps(hass_storage[f"{DOMAIN}.{entry.entry_id}"])
+    for leak in ("ExampleGuest", "ExampleThread", "fd00db8", "examplesite"):
+        assert leak not in stored, leak
+
+
+async def test_tagless_fabric_baseline_is_adopted(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    config_entry: MockConfigEntry,
+    fake_unifi: FakeUnifiClient,
+    ha_nodes: dict[int, str],
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    home = fake_unifi.thread_networks[0]
+    keys = sorted(fabric_key(f) for f in home.fabrics or ())
+    hass_storage[f"{DOMAIN}.{config_entry.entry_id}"] = {
+        "version": 1,
+        "key": f"{DOMAIN}.{config_entry.entry_id}",
+        "data": {"mappings": {}, "known_fabrics": keys},
+    }
+    fake_unifi.thread_networks = [_with_fabric(home, NEW_FABRIC)]
+    await _setup(hass, config_entry, {OPT_FABRIC_ALERTS: True})
+    await _advance(hass, freezer, FIRST)
+    store = config_entry.runtime_data.store
+    # Kept, not taken again: the new fabric still raises the alert.
+    assert store.known_fabrics == frozenset(keys)
+    assert store.known_fabrics_scope is not None
+    assert _issue(hass) is not None
 
 
 async def test_known_fabrics_survive_a_restart(
@@ -465,6 +698,18 @@ async def test_known_fabrics_survive_a_restart(
     loaded = MappingStore(hass, "entry-1")
     await loaded.async_load()
     assert loaded.known_fabrics == frozenset({"65521:abc", "none:def"})
+    assert loaded.known_fabrics_scope is None
+    await loaded.async_set_known_fabrics(["65521:abc"], scope=("t1", "i1"))
+    await hass.async_block_till_done()
+    again = MappingStore(hass, "entry-1")
+    await again.async_load()
+    assert again.known_fabrics == frozenset({"65521:abc"})
+    assert again.known_fabrics_scope == ("t1", "i1")
+    # Without a scope the stored one is kept (the repair fix flow).
+    await again.async_set_known_fabrics(["65521:abc", "none:def"])
+    assert again.known_fabrics_scope == ("t1", "i1")
+    await again.async_clear_known_fabrics()
+    assert again.known_fabrics is None and again.known_fabrics_scope is None
     # A store from before this key (or a malformed one) has no baseline.
     hass_storage[f"{DOMAIN}.entry-2"] = {
         "version": 1,

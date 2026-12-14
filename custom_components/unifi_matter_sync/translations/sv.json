@@ -161,7 +161,7 @@
               "health_polling": "På som standard. Läser signal, anslutning och förälder från UniFi, bara läsning. Stäng av för att stoppa avläsningen. Hälsoentiteterna visas då som otillgängliga.",
               "health_interval_minutes": "Minuter mellan avläsningar, 1 till 60. Standard 5. Efter fel fördubblas väntetiden, upp till fyra gånger det här värdet.",
               "health_read_nodes": "Av som standard. Varje hälsoavläsning läser då också UniFis lista över Matter-noder (en extra begäran som bara läser) och jämför den med klientlistan, Thread-nätverken och det Thread-nätverk som dina Matter-enheter rapporterar. Aktivera sensorn UniFi-avvikelser för att se resultatet.",
-              "fabric_alerts": "Av som standard. Den första avläsningen som ser Matter-fabrics på Thread-nätverket sparar dem som kända, utan varning. Med detta på ger en fabric utanför den uppsättningen ett reparationsärende som också listar de fabrics som godtogs då."
+              "fabric_alerts": "Av som standard. Den första avläsningen som ser Matter-fabrics på Thread-nätverket sparar dem som kända, utan varning. Med detta på ger en fabric utanför den uppsättningen ett reparationsärende som också visar vilka av de listade fabrics som redan är kända."
             }
           },
           "devices": {

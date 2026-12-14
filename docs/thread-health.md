@@ -86,6 +86,11 @@ code), and the controllers UniFi names (`controller_home_assistant`,
 `controller_other`, `controller_unknown` when UniFi sends none). Counts and
 keywords only, never an id, address or name.
 
+With a Thread network scope set, the drift sensor still compares every
+Thread network UniFi lists, as the setup doctor does: the UniFi Matter node
+list is not per network, so a node on another network is not counted as
+drift.
+
 The Home Assistant side is only what each Matter node reports in its Thread
 Network Diagnostics (network name, extended PAN id and channel, from the
 Matter server's cache). Home Assistant's Thread integration and its datasets
@@ -97,15 +102,25 @@ the Home Assistant side, see [Setup doctor](doctor.md).
 
 UniFi can list the Matter fabrics on a Thread network (label, vendor id and
 vendor name; which fields it sends is not verified live). The first poll that
-sees such a list stores it as the **known set**, silently, so an existing
-install starts without an alert. Only a vendor id and a hash of the label are
-stored, never the label. After that, a fabric outside the known set turns on
-the Unknown Matter fabric binary sensor. With the option **Alert on unknown
-Matter fabrics** on (off by default) it also raises a repair issue, which
-lists the new fabrics and the fabrics that were accepted into the known set
-without an alert, so you can check those too. The issue goes away when the
-fabric is no longer listed or the option is switched off. Labels are shown
-sanitised and are redacted in the diagnostics.
+sees at least one fabric stores the list as the **known set**, silently, so
+an existing install starts without an alert. This first list is trusted
+without asking. An empty list is not taken as the known set. Only a vendor id
+and a hash of the label are stored, never the label.
+
+The known set belongs to the entry's site and Thread network, stored as
+hashes only. The same network keeps it: a network renamed in UniFi (same
+extended PAN id) or an entry that gains the extended PAN id of the network it
+already had. When Reconfigure picks another site or network the known set is
+dropped, and the next poll that sees fabrics takes a new one, also trusted
+without asking. If an unknown fabric alert was open at that moment, a warning
+is logged.
+
+After that, a fabric outside the known set turns on the Unknown Matter fabric
+binary sensor. With the option **Alert on unknown Matter fabrics** on (off by
+default) it also raises a repair issue, which lists the new fabrics and the
+listed fabrics that are already in the known set, so you can check those too.
+The issue goes away when the fabric is no longer listed or the option is
+switched off. Labels are shown sanitised and are redacted in the diagnostics.
 
 ## How entities find their device
 

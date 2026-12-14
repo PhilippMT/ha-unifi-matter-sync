@@ -250,6 +250,8 @@ class ThreadFabricsSensor(ThreadNetworkEntity, SensorEntity):
 
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_state_class = SensorStateClass.MEASUREMENT
+    # Labels change rarely but are not history worth keeping.
+    _unrecorded_attributes = frozenset({"fabrics"})
 
     @property
     def _fabrics(self) -> list[Any] | None:
