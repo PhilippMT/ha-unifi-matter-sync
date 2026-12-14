@@ -28,7 +28,9 @@ drift: a FAILED record or a node commissioned by another controller is a
 fact about the console, not a disagreement between two lists.
 
 The fabric inventory helpers at the end key a fabric by its vendor id and a
-hash of its label, so the stored baseline never holds a label.
+hash of its label, so the stored baseline never holds a label. The scope a
+baseline belongs to (site and Thread network) is stored as salted hashes
+too, never as a name or extended PAN id.
 """
 
 from __future__ import annotations
@@ -278,6 +280,44 @@ def fabric_key(fabric: ThreadFabric) -> str:
     vendor = str(fabric.vendor_id) if fabric.vendor_id is not None else "none"
     digest = hashlib.sha256((fabric.label or "").encode()).hexdigest()[:16]
     return f"{vendor}:{digest}"
+
+
+# Separates the fabric scope hashes from any other use of the same values.
+_FABRIC_SCOPE_SALT: Final = "unifi_matter_sync fabric baseline scope"
+
+
+def _scope_hash(kind: str, site: str, value: str) -> str:
+    raw = "\x00".join((_FABRIC_SCOPE_SALT, kind, site.strip(), value))
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def fabric_scope(
+    site: str, network: str | None, ext_pan_id: str | None
+) -> tuple[str, str | None]:
+    """Return the stored identity of the scope a fabric baseline belongs to.
+
+    (hash of site and network name, hash of site and extended PAN id or None
+    when the id is not known). Hashes only: the store never holds a network
+    name or an extended PAN id.
+    """
+    name = _scope_hash("name", site, network or "")
+    ident = _scope_hash("id", site, ext_pan_id) if ext_pan_id is not None else None
+    return name, ident
+
+
+def same_fabric_scope(
+    stored: tuple[str, str | None], current: tuple[str, str | None]
+) -> bool:
+    """Return True when a stored baseline scope is the current one.
+
+    Both hashes include the site. Both ids known: they decide (a renamed
+    network keeps its baseline). An id missing on either side: the names
+    decide (an entry that gains the id of the same network keeps it).
+    """
+    (stored_name, stored_id), (name, ident) = stored, current
+    if stored_id is not None and ident is not None:
+        return stored_id == ident
+    return stored_name == name
 
 
 def network_fabrics(

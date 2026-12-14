@@ -129,12 +129,14 @@ class ThreadUnknownFabricSensor(ThreadNetworkEntity, BinarySensorEntity):
     """On when UniFi lists a Matter fabric that is not in the stored baseline.
 
     Disabled by default. The baseline is taken silently from the first poll
-    that sees a fabric list. Unknown while no network lists fabrics.
+    that sees at least one fabric. Unknown while no network lists fabrics.
     """
 
     _attr_device_class = BinarySensorDeviceClass.PROBLEM
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_entity_registry_enabled_default = False
+    # Fabric labels are not history worth keeping.
+    _unrecorded_attributes = frozenset({"unknown_fabrics"})
 
     @property
     def is_on(self) -> bool | None:
