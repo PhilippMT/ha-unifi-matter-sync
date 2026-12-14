@@ -25,13 +25,15 @@ from typing import TYPE_CHECKING, Any
 
 from homeassistant.core import HassJob, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
-from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import entity_registry as er, issue_registry as ir
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
 from .const import (
     BORDER_ROUTER_STALE_AFTER,
+    CONF_SITE,
+    DEFAULT_SITE,
     DEVICE_ENTITY_KEYS,
     DOMAIN,
     FABRIC_ALERTS_DEFAULT,
@@ -44,6 +46,7 @@ from .const import (
     HEALTH_POLLING_DEFAULT,
     HEALTH_READ_NODES_DEFAULT,
     HEALTH_STALE_AFTER,
+    ISSUE_UNKNOWN_FABRIC,
     OPT_FABRIC_ALERTS,
     OPT_HEALTH_INTERVAL,
     OPT_HEALTH_POLLING,
@@ -54,8 +57,10 @@ from .drift import (
     DriftSummary,
     compute_drift,
     fabric_key,
+    fabric_scope,
     ha_reports,
     network_fabrics,
+    same_fabric_scope,
     unknown_fabrics,
 )
 from .issues import (
@@ -506,20 +511,58 @@ class ThreadHealthCoordinator(DataUpdateCoordinator[HealthData | None]):
             _LOGGER.debug("Matter node list not available: %s", type(err).__name__)
             return None
 
+    def _fabric_scope(self) -> tuple[str, str | None]:
+        """Return the scope hashes of the entry's site and Thread network."""
+        view = self._sync_manager.scope()
+        site = str(self.config_entry.data.get(CONF_SITE, DEFAULT_SITE))
+        return fabric_scope(site, view.own, view.own_id)
+
+    async def _async_check_fabric_scope(self) -> None:
+        """Keep the baseline only while it belongs to the entry's scope.
+
+        A baseline stored without a scope, or of the same site and network
+        (the same extended PAN id after a rename, or the same name when an id
+        is missing on either side), takes the current scope and keeps its
+        keys. A baseline of another site or network says nothing here: it is
+        dropped, and the next poll that lists fabrics takes a new one.
+        """
+        store = self.config_entry.runtime_data.store
+        if store.known_fabrics is None:
+            return
+        scope = self._fabric_scope()
+        stored = store.known_fabrics_scope
+        if stored is None or same_fabric_scope(stored, scope):
+            await store.async_set_known_fabrics(store.known_fabrics, scope=scope)
+            return
+        ids = self._sync_manager.ids
+        issue_id = ids.issue(ISSUE_UNKNOWN_FABRIC)
+        if ir.async_get(self.hass).async_get_issue(DOMAIN, issue_id) is not None:
+            _LOGGER.warning(
+                "The site or Thread network of this entry changed while an "
+                "unknown fabric alert was open; the fabric baseline is dropped "
+                "and the next fabric list is taken as known"
+            )
+        await store.async_clear_known_fabrics()
+        async_sync_unknown_fabric_issue(self.hass, None, [], ids)
+
     async def _async_track_fabrics(
         self, fabrics: tuple[ThreadFabric, ...] | None
     ) -> tuple[ThreadFabric, ...] | None:
         """Compare the fabrics with the stored baseline; return the unknown ones.
 
-        The first poll that sees a fabric list stores it as the baseline,
-        silently. With fabric_alerts on, a fabric outside the baseline raises
-        the unknown_fabric repair issue, which also lists the fabrics the
-        baseline accepted. With it off the issue is removed.
+        The baseline belongs to the entry's site and Thread network
+        (_async_check_fabric_scope). The first poll of that scope that sees
+        at least one fabric stores the list as the baseline, silently; an
+        empty list is not taken. With fabric_alerts on, a fabric outside the
+        baseline raises the unknown_fabric repair issue, which also lists the
+        listed fabrics that are already in the baseline. With it off the
+        issue is removed.
         """
         alerts = bool(
             self.config_entry.options.get(OPT_FABRIC_ALERTS, FABRIC_ALERTS_DEFAULT)
         )
         ids = self._sync_manager.ids
+        await self._async_check_fabric_scope()
         if fabrics is None:
             if not alerts:
                 async_sync_unknown_fabric_issue(self.hass, None, [], ids)
@@ -527,7 +570,12 @@ class ThreadHealthCoordinator(DataUpdateCoordinator[HealthData | None]):
         store = self.config_entry.runtime_data.store
         known = store.known_fabrics
         if known is None:
-            await store.async_set_known_fabrics(fabric_key(f) for f in fabrics)
+            if not fabrics:
+                async_sync_unknown_fabric_issue(self.hass, None, [], ids)
+                return ()
+            await store.async_set_known_fabrics(
+                (fabric_key(f) for f in fabrics), scope=self._fabric_scope()
+            )
             known = store.known_fabrics or frozenset()
         unknown = unknown_fabrics(fabrics, known)
         accepted = [f for f in fabrics if fabric_key(f) in known]
@@ -589,9 +637,12 @@ class ThreadHealthCoordinator(DataUpdateCoordinator[HealthData | None]):
             own is not None and networks is not None and len(networks) > 0 and not mine,
             self._sync_manager.ids,
         )
-        # The drift check needs every client: a node whose client is on
-        # another network is not without a client.
+        # The drift check needs every client and every network: the UniFi
+        # Matter node list is not per network, so a node on another Thread
+        # network is neither without a client nor on a wrong channel. The
+        # setup doctor compares the same unscoped lists.
         all_clients = clients
+        all_networks = networks
         if own is not None:
             # Issue 16: the network sensors and the topology show the entry's
             # own Thread network only. A client without a network name stays.
@@ -612,7 +663,7 @@ class ThreadHealthCoordinator(DataUpdateCoordinator[HealthData | None]):
             compute_drift(
                 matter_nodes,
                 all_clients,
-                networks,
+                all_networks,
                 ha_reports(r.node for r in outcome.results),
                 self._client.non_thread_client_ids(),
             )
