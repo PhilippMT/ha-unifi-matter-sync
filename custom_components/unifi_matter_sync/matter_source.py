@@ -91,7 +91,9 @@ _CHILD_IDENTIFIER = re.compile(
 
 # Attribute paths are "<endpoint>/<cluster>/<attribute>".
 _NETWORK_COMMISSIONING_FEATURE_MAP = "0/49/65532"
+_WIFI_FEATURE_BIT = 0x01
 _THREAD_FEATURE_BIT = 0x02
+_ETHERNET_FEATURE_BIT = 0x04
 _POWER_SOURCE_CLUSTER = 47
 _POWER_SOURCE_BATTERY_BIT = 0x02
 _ICD_MANAGEMENT_CLUSTER = 70
@@ -368,6 +370,16 @@ def _thread_confirmed(attributes: Mapping[str, Any]) -> bool:
         isinstance(feature_map, int)
         and not isinstance(feature_map, bool)
         and bool(feature_map & _THREAD_FEATURE_BIT)
+    )
+
+
+def _wifi_confirmed(attributes: Mapping[str, Any]) -> bool:
+    feature_map = attributes.get(_NETWORK_COMMISSIONING_FEATURE_MAP)
+    return (
+        isinstance(feature_map, int)
+        and not isinstance(feature_map, bool)
+        and bool(feature_map & _WIFI_FEATURE_BIT)
+        and not bool(feature_map & (_THREAD_FEATURE_BIT | _ETHERNET_FEATURE_BIT))
     )
 
 
@@ -1054,6 +1066,7 @@ async def async_get_nodes(
                 ha_device_id=device.id if device else None,
                 added_at=getattr(device, "created_at", None) if device else None,
                 thread_confirmed=thread_confirmed,
+                wifi_confirmed=_wifi_confirmed(attributes),
                 supported_fabrics=_opt_int(attributes.get(_SUPPORTED_FABRICS)),
                 commissioned_fabrics=_opt_int(attributes.get(_COMMISSIONED_FABRICS)),
                 ipv6_addresses=parse_network_interfaces(

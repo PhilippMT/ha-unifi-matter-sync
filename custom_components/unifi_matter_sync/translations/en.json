@@ -297,7 +297,7 @@
   "services": {
     "sync": {
       "name": "Sync",
-      "description": "Compares Matter Thread devices in Home Assistant with UniFi and reports what is missing. With write mode api, dry_run false and confirm true it adds missing devices to UniFi, one at a time.",
+      "description": "Compares Matter Thread and confirmed Wi-Fi devices in Home Assistant with UniFi and reports what is missing. With write mode api, dry_run false and confirm true it adds missing devices to UniFi, one at a time.",
       "fields": {
         "config_entry_id": {
           "name": "Config entry",

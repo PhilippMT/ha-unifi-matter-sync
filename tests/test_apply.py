@@ -206,6 +206,35 @@ async def test_add_one_then_idempotent_second_run(
     )
 
 
+async def test_confirmed_wifi_device_can_be_added(
+    hass: HomeAssistant,
+    api_entry: MockConfigEntry,
+    matter_entry: MockConfigEntry,
+    fake_unifi: FakeUnifiClient,
+    fake_matter_client: FakeMatterClient,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    devices = add_ha_nodes(
+        hass,
+        matter_entry,
+        fake_matter_client,
+        [
+            {
+                "node_id": 11,
+                "name": "Wi-Fi plug",
+                "vendor": "Example Plug Co",
+                "model": "Wi-Fi Plug Example",
+                "feature_map": 1,
+            }
+        ],
+    )
+    freezer.tick(timedelta(hours=1))
+    response = await _apply(hass, device_id=devices[11])
+    assert _outcomes(response) == [("Wi-Fi plug", "added")]
+    assert fake_matter_client.open_calls == [(11, None)]
+    assert fake_unifi.calls.count("add") == 1
+
+
 async def test_identical_name_pair_resolved_by_stored_mapping(
     hass: HomeAssistant,
     api_entry: MockConfigEntry,
