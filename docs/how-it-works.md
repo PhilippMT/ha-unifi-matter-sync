@@ -10,6 +10,10 @@ What the integration reads, what it does and what it never does. [Back to the RE
   present in UniFi; that this means "commissioned in UniFi" is not verified,
   see [Known limitations](known-limitations.md). Only UniFi OS consoles are
   supported.
+- Identifies Matter over Wi-Fi devices from Home Assistant's
+  NetworkCommissioning feature map. They are kept separate from Thread-client
+  matching and compared with UniFi's Matter node list by model; existing or
+  ambiguous commissioned nodes are never added.
 - Matches them (manual mapping, learned mapping, IPv6 address, name, then a
   count per vendor and model) and shows a report as one persistent
   notification, a "Missing in UniFi" sensor and a service response.
@@ -55,7 +59,9 @@ read in 0.3.1, and the optional automatic sync in 0.4.
   automatic sync (off by default).
 - Exception: the read only [Thread health sensors](thread-health.md) poll two
   GET requests (clients, Thread networks) every 5 minutes by default.
-- **Thread only.** Wi-Fi and Ethernet Matter devices are skipped.
+- Wi-Fi Matter devices can be added when their transport is confirmed and the
+  UniFi Matter node list confirms no commissioned device of the same model.
+  Ethernet and unconfirmed transports remain skipped.
 - No renaming of devices in Home Assistant. Renaming a UniFi Matter node
   to the Home Assistant name exists only as the opt in `sync_names`
   action (off by default, Home Assistant overwrites UniFi names, preview
@@ -71,11 +77,11 @@ read in 0.3.1, and the optional automatic sync in 0.4.
   (Settings > Matter). From Home Assistant: the devices of its Matter
   integration, with their model, vendor, availability and, when present,
   the addresses they report.
-- **Which devices an entry compares.** With one entry, every Matter Thread
-  device (or, with a Thread network chosen, the devices that do not report
-  another network). With several entries, only the devices on the entry's
-  own Thread network; a device whose owner is not known is never reported
-  missing or added. See
+- **Which devices an entry compares.** With one entry, every Matter Thread or
+  confirmed Wi-Fi device (or, with a Thread network chosen, the devices that
+  do not report another network). With several entries, only devices on the
+  entry's own Thread network; a device whose owner is not known is never
+  reported missing or added. See
   [More than one UniFi console or site](multiple-consoles.md#the-scope-one-thread-network-per-entry).
 - **How matching works.** Manual mappings first, then stored mappings
   learned from earlier name matches, then IPv6 address evidence, then names

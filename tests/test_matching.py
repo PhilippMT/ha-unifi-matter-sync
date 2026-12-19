@@ -21,7 +21,7 @@ from custom_components.unifi_matter_sync.models import (
     SkipReason,
 )
 from custom_components.unifi_matter_sync.notify import _reason
-from custom_components.unifi_matter_sync.unifi.api import UnifiThreadClient
+from custom_components.unifi_matter_sync.unifi.api import MatterNode, UnifiThreadClient
 
 NOW = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
 G95 = "LAMPA G95 806lm"
@@ -71,7 +71,10 @@ def client(
 def run(nodes, clients, **cfg):  # type: ignore[no-untyped-def]
     cfg.setdefault("now", NOW)
     unifi_nodes = cfg.pop("unifi_nodes", ())
-    outcome = match_nodes(nodes, clients, MatchConfig(**cfg), unifi_nodes)
+    non_thread_ids = cfg.pop("non_thread_client_ids", ())
+    outcome = match_nodes(
+        nodes, clients, MatchConfig(**cfg), unifi_nodes, non_thread_ids
+    )
     return outcome, {r.node.node_id: r for r in outcome.results}
 
 
@@ -185,6 +188,46 @@ def test_bucket_zero_unifi_is_missing() -> None:
     nodes = [node(1, "A"), node(2, "B")]
     _, res = run(nodes, [client("1000009", model="Other")])
     assert {r.state for r in res.values()} == {MatchState.MISSING}
+
+
+def test_wifi_node_is_not_matched_against_thread_clients() -> None:
+    wifi = node(1, G95, is_thread=False, wifi_confirmed=True)
+    _, res = run([wifi], [client("1000001")])
+    assert res[1].state is MatchState.MISSING
+
+
+def test_wifi_node_is_present_when_unifi_lists_its_model() -> None:
+    wifi = node(1, G95, is_thread=False, wifi_confirmed=True)
+    unifi_node = MatterNode(
+        node_id=2000001,
+        client_id="9000001",
+        status="COMMISSIONED",
+        error_code=None,
+        created_at=None,
+        finished_at=None,
+        device_name=G95,
+    )
+    _, res = run(
+        [wifi],
+        [],
+        unifi_nodes=[unifi_node],
+        non_thread_client_ids={"9000001"},
+    )
+    assert res[1].state is MatchState.PRESENT_OFFLINE
+
+
+def test_wifi_node_is_unconfirmed_when_unifi_matter_list_unavailable() -> None:
+    wifi = node(1, G95, is_thread=False, wifi_confirmed=True)
+    _, res = run([wifi], [], unifi_nodes=None)
+    assert res[1].state is MatchState.MISSING
+    assert res[1].unconfirmed
+
+
+def test_unavailable_wifi_node_is_skipped() -> None:
+    wifi = node(1, G95, is_thread=False, wifi_confirmed=True, available=False)
+    _, res = run([wifi], [])
+    assert res[1].state is MatchState.SKIPPED
+    assert res[1].reason is SkipReason.UNAVAILABLE
 
 
 def test_unavailable_tiebreaker_inside_bucket() -> None:

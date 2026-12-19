@@ -360,7 +360,7 @@ def _pre_skip(node: HaMatterNode, config: MatchConfig) -> SkipReason | None:
         return SkipReason.TEST_NODE
     if node.is_bridge:
         return SkipReason.BRIDGE
-    if not node.is_thread:
+    if not node.is_thread and not node.wifi_confirmed:
         return SkipReason.NOT_THREAD
     if (
         config.now is not None
@@ -419,6 +419,86 @@ def match_nodes(
             done(MatchResult(node, MatchState.SKIPPED, reason=reason))
         else:
             eligible.append(node)
+
+    wifi_nodes = [node for node in eligible if node.wifi_confirmed]
+    eligible = [node for node in eligible if not node.wifi_confirmed]
+    wifi_models: dict[str, list[HaMatterNode]] = defaultdict(list)
+    for node in wifi_nodes:
+        if not node.available:
+            done(
+                MatchResult(
+                    node,
+                    MatchState.SKIPPED,
+                    reason=SkipReason.UNAVAILABLE,
+                )
+            )
+        elif node.is_sleepy and not config.is_targeted(node.node_id):
+            done(
+                MatchResult(
+                    node,
+                    MatchState.SKIPPED,
+                    reason=SkipReason.SLEEPY,
+                    message=SLEEPY_MESSAGE,
+                )
+            )
+        elif normalize(node.model):
+            wifi_models[normalize(node.model)].append(node)
+        else:
+            done(
+                MatchResult(
+                    node,
+                    MatchState.MISSING,
+                    message="Wi-Fi device model is unknown",
+                    unconfirmed=True,
+                )
+            )
+    for model, group in wifi_models.items():
+        if node_list is None:
+            for node in group:
+                done(
+                    MatchResult(
+                        node,
+                        MatchState.MISSING,
+                        message="UniFi's Matter node list could not confirm absence",
+                        unconfirmed=True,
+                    )
+                )
+            continue
+        existing = [
+            item
+            for item in node_list
+            if item.status not in NODE_STATUSES_ENDED
+            and normalize(item.device_name) == model
+        ]
+        if existing:
+            for node in group:
+                if (
+                    len(existing) >= len(group)
+                    and all(
+                        item.status == NODE_STATUS_COMMISSIONED for item in existing
+                    )
+                ):
+                    done(
+                        MatchResult(
+                            node,
+                            MatchState.PRESENT_OFFLINE,
+                            message=PRESENT_OFFLINE_MESSAGE,
+                        )
+                    )
+                else:
+                    done(
+                        MatchResult(
+                            node,
+                            MatchState.MISSING,
+                            message=ORPHAN_SURPLUS_MESSAGE.format(
+                                count=len(existing)
+                            ),
+                            unconfirmed=True,
+                        )
+                    )
+        else:
+            for node in group:
+                done(MatchResult(node, MatchState.MISSING))
 
     # 1. Manual mappings.
     for node in eligible:

@@ -601,7 +601,7 @@ class SyncManager:
             return not (
                 node.is_bridge
                 or node.is_test_node
-                or not node.is_thread
+                or not (node.is_thread or node.wifi_confirmed)
                 or node.key in ignored
             )
 
@@ -1767,9 +1767,11 @@ class SyncManager:
                 message="the manual mapping points at a client UniFi does not "
                 "list; fix the mapping in the options",
             )
-        if not node.thread_confirmed:
+        if not node.thread_confirmed and not node.wifi_confirmed:
             return DeviceApplyResult(
-                node, ApplyOutcome.THREAD_NOT_CONFIRMED, message="Thread not confirmed"
+                node,
+                ApplyOutcome.THREAD_NOT_CONFIRMED,
+                message="Thread not confirmed",
             )
         if (record := self._store.added.get(node.key)) is not None and not readd:
             return DeviceApplyResult(

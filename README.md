@@ -1,8 +1,8 @@
 # UniFi Matter Sync
 
 A Home Assistant custom integration that compares the Matter devices in Home
-Assistant with the Thread client list of a UniFi Network console and
-**reports** which Matter over Thread devices UniFi does not know about yet.
+Assistant with a UniFi Network console and **reports** which Matter over
+Thread or Wi-Fi devices UniFi does not know about yet.
 In an opt in write mode it can also **add** them to UniFi, one device per run,
 on demand or on an optional schedule. It also provides Thread health sensors
 and a mesh card that draws which device routes through which.
