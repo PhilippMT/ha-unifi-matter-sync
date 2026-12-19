@@ -196,14 +196,18 @@ async def test_fabric_and_thread_confirmation_attributes(
             {"node_id": 1, "name": "a", "feature_map": 2, "fabrics": (5, 5)},
             {"node_id": 2, "name": "b", "feature_map": None},
             {"node_id": 3, "name": "c", "feature_map": 1},
+            {"node_id": 4, "name": "d", "feature_map": 3},
         ],
     )
     nodes = {n.node_id: n for n in await matter_source.async_get_nodes(hass)}
     assert nodes[1].thread_confirmed and nodes[1].fabrics_full
-    # Unknown transport: still Thread for the report, never confirmed.
+    # Unknown transport: still treated as Thread for the report, never confirmed.
     assert nodes[2].is_thread and not nodes[2].thread_confirmed
     assert not nodes[2].fabrics_full
     assert not nodes[3].is_thread and not nodes[3].thread_confirmed
+    assert nodes[3].wifi_confirmed
+    assert nodes[4].is_thread and nodes[4].thread_confirmed
+    assert not nodes[4].wifi_confirmed
 
 
 async def test_incomplete_window_payload_is_revoked(

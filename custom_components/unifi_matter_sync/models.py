@@ -28,6 +28,8 @@ class HaMatterNode:
     # True only when the NetworkCommissioning feature map says Thread. The
     # report treats an unknown transport as Thread; write mode never does.
     thread_confirmed: bool = False
+    # True only when the NetworkCommissioning feature map says Wi-Fi.
+    wifi_confirmed: bool = False
     # OperationalCredentials SupportedFabrics (0/62/2) and CommissionedFabrics
     # (0/62/3), when Home Assistant has them.
     supported_fabrics: int | None = None

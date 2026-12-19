@@ -65,9 +65,17 @@ what is unverified and what is known not to work.
   UCG Ultra are untested.
 - **Network requirements are not checked.** See
   [Network requirements](troubleshooting.md#network-requirements).
-- **Thread detection** uses the NetworkCommissioning feature map on endpoint 0
-  when available, otherwise a node is assumed to be Thread. Ignore it in the
-  options if that is wrong.
+- **Transport detection** uses the NetworkCommissioning feature map on
+  endpoint 0. Unknown transports are assumed to be Thread for reports but are
+  never auto-added; Wi-Fi is only treated as confirmed when the feature map
+  advertises Wi-Fi without Thread or Ethernet.
+- **Matter over Wi-Fi support** is based on the NetworkCommissioning Wi-Fi
+  feature bit and the UniFi Matter node list's `device_name`. It has not been
+  verified against a live UniFi console or Wi-Fi Matter device. To avoid a
+  duplicate add, any commissioned UniFi node with the same model makes the
+  Wi-Fi device present or unconfirmed; automatic matching by Wi-Fi client
+  address is not implemented. Multi-entry scope remains fail-closed when a
+  Wi-Fi device has no Thread network identity.
 - **UniFi field mapping** for the V2 active client list is based on the
   documented field names and has only been tested against synthetic data.
   Missing keys are tolerated.

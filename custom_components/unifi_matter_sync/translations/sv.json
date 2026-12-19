@@ -297,7 +297,7 @@
   "services": {
     "sync": {
       "name": "Synkronisera",
-      "description": "Jämför Matter-enheter på Thread i Home Assistant med UniFi och rapporterar vad som saknas. Med skrivläget api, dry_run false och confirm true lägger den till saknade enheter i UniFi, en i taget.",
+      "description": "Jämför Matter-enheter på Thread och bekräftade Wi-Fi-enheter i Home Assistant med UniFi och rapporterar vad som saknas. Med skrivläget api, dry_run false och confirm true lägger den till saknade enheter i UniFi, en i taget.",
       "fields": {
         "config_entry_id": {
           "name": "Konfigurationspost",
